@@ -1,0 +1,286 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <memory>
+#include <cstring>
+#include <windows.h>
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
+#include <obs-module.h>
+#include <obs-frontend-api.h>
+#include <QWidget>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QPushButton>
+#include <QListWidget>
+#include <QComboBox>
+#include <QFontComboBox>
+#include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QSpinBox>
+#include <QLineEdit>
+#include <QLabel>
+#include <QFileDialog>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <utility>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QMessageBox>
+#include <QInputDialog>
+#include <QUuid>
+#include <QStringList>
+#include <QSignalBlocker>
+#include <vector>
+
+
+// OBS_LEGENDAS_GDI_MEASURE_V2: mesma familia, altura e flags do Texto (GDI+).
+class ObsGdiMeasure {
+    ULONG_PTR token = 0;
+    HDC dc = nullptr;
+    HFONT handle = nullptr;
+    std::unique_ptr<Gdiplus::Font> font;
+    std::unique_ptr<Gdiplus::Graphics> graphics;
+public:
+    ObsGdiMeasure(const QString &family, const QString &style, int height) {
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return;
+        dc = CreateCompatibleDC(nullptr);
+        if (!dc) return;
+        LOGFONTW lf = {};
+        lf.lfHeight = height; // OBS usa face_size diretamente em LOGFONT.
+        lf.lfWeight = obsLegendasBold(style) ? FW_BOLD : FW_DONTCARE;
+        lf.lfItalic = obsLegendasItalic(style);
+        lf.lfQuality = ANTIALIASED_QUALITY;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        const QString face = family.left(LF_FACESIZE - 1);
+        memcpy(lf.lfFaceName, face.utf16(), size_t(face.size()) * sizeof(wchar_t));
+        handle = CreateFontIndirectW(&lf);
+        if (!handle) return;
+        font.reset(new Gdiplus::Font(dc, handle));
+        graphics.reset(new Gdiplus::Graphics(dc));
+    }
+    ~ObsGdiMeasure() {
+        graphics.reset(); font.reset();
+        if (handle) DeleteObject(handle);
+        if (dc) DeleteDC(dc);
+        if (token) Gdiplus::GdiplusShutdown(token);
+    }
+    qreal width(const QString &s) const {
+        if (!font || !graphics || font->GetLastStatus() != Gdiplus::Ok) return 1e9;
+        Gdiplus::StringFormat format;
+        format.SetFormatFlags(Gdiplus::StringFormatFlagsNoFitBlackBox |
+                              Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+        Gdiplus::RectF box;
+        const Gdiplus::Status result = graphics->MeasureString(
+            reinterpret_cast<const WCHAR *>(s.utf16()), s.size(), font.get(),
+            Gdiplus::PointF(0.0f, 0.0f), &format, &box);
+        return result == Gdiplus::Ok ? box.Width : 1e9;
+    }
+    static bool obsLegendasBold(const QString &s) {
+        return s.contains("bold", Qt::CaseInsensitive) ||
+               s.contains("negrito", Qt::CaseInsensitive);
+    }
+    static bool obsLegendasItalic(const QString &s) {
+        return s.contains("italic", Qt::CaseInsensitive) ||
+               s.contains("italico", Qt::CaseInsensitive) ||
+               s.contains("itálico", Qt::CaseInsensitive);
+    }
+};
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE("obs-legendas", "pt-BR")
+
+struct TextFile { QString name, text; };
+struct SubtitleScene { QString name; std::vector<TextFile> files; };
+
+class LegendasDock : public QWidget {
+    QComboBox *scenes, *files, *styles;
+    QFontComboBox *fonts;
+    QSpinBox *size, *width, *lines;
+    QLineEdit *target;
+    QListWidget *slides;
+    QLabel *status;
+    std::vector<SubtitleScene> collection{{"Cena 1", {}}};
+    QStringList pages;
+    int onAir = -1;
+    int sceneIndex() const { return scenes->currentIndex(); }
+    SubtitleScene &scene() { return collection.at(size_t(sceneIndex())); }
+    void refreshScenes() {
+        QSignalBlocker block(scenes); scenes->clear();
+        for (const auto &s : collection) scenes->addItem(s.name);
+        scenes->setCurrentIndex(0); refreshFiles();
+    }
+    void refreshFiles() {
+        QSignalBlocker block(files); files->clear();
+        if (sceneIndex() < 0) return;
+        for (const auto &f : scene().files) files->addItem(f.name);
+        rebuild();
+    }
+    QFont chosenFont() const {
+        QFont f(fonts->currentFont()); f.setPixelSize(size->value());
+        f.setStyleName(styles->currentText()); return f;
+    }
+    void refreshStyles() {
+        const QString family = fonts->currentFont().family();
+        const QStringList names = QFontDatabase::styles(family);
+        QSignalBlocker block(styles); styles->clear(); styles->addItems(names);
+        if (styles->count()) styles->setCurrentIndex(0);
+        rebuild();
+    }
+    void rebuild() {
+        pages.clear(); slides->clear(); onAir = -1;
+        if (sceneIndex() < 0 || files->currentIndex() < 0) return;
+        QString text = scene().files.at(size_t(files->currentIndex())).text;
+        const ObsGdiMeasure metrics(fonts->currentFont().family(),
+                                    styles->currentText(), size->value());
+        const QStringList paragraphs = text.replace("\r", "").split(QRegularExpression("\\n\\s*\\n"));
+        for (const auto &paragraph : paragraphs) {
+            QStringList group; QString line;
+            const QStringList words = paragraph.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+            for (const auto &word : words) {
+                const QString candidate = line.isEmpty() ? word : line + " " + word;
+                if (!line.isEmpty() && metrics.width(candidate) > width->value()) {
+                    group << line; line.clear();
+                    if (group.size() >= lines->value()) { pages << group.join("\n"); group.clear(); }
+                }
+                line = line.isEmpty() ? word : line + " " + word;
+            }
+            if (!line.isEmpty()) group << line;
+            if (!group.isEmpty()) pages << group.join("\n");
+        }
+        for (int i = 0; i < pages.size(); ++i)
+            slides->addItem(QString::number(i + 1) + "  " + pages.at(i));
+    }
+    void writeText(const QString &text) {
+        QByteArray name = target->text().trimmed().toUtf8();
+        obs_source_t *source = obs_get_source_by_name(name.constData());
+        if (!source) { status->setText("Fonte não encontrada no OBS"); return; }
+        const char *id = obs_source_get_unversioned_id(source);
+        if (!id || QByteArray(id) != "text_gdiplus") {
+            status->setText("Escolha uma fonte Texto (GDI+)"); obs_source_release(source); return;
+        }
+        // PARTE_A_FONTE_EXATA: tamanho fixo em pt; texto quebra por largura.
+        // Preserve as demais propriedades da fonte (cores, contorno, alinhamento).
+        obs_data_t *settings = obs_source_get_settings(source);
+        obs_data_t *fontSettings = obs_data_get_obj(settings, "font");
+        if (!fontSettings) fontSettings = obs_data_create();
+        const QByteArray family = fonts->currentFont().family().toUtf8();
+        const QByteArray style = styles->currentText().toUtf8();
+        obs_data_set_string(fontSettings, "face", family.constData());
+        obs_data_set_string(fontSettings, "style", style.constData());
+        obs_data_set_int(fontSettings, "size", size->value());
+        const QString styleName = styles->currentText();
+        const int fontFlags = (ObsGdiMeasure::obsLegendasBold(styleName) ? OBS_FONT_BOLD : 0) |
+                              (ObsGdiMeasure::obsLegendasItalic(styleName) ? OBS_FONT_ITALIC : 0);
+        obs_data_set_int(fontSettings, "flags", fontFlags);
+        obs_data_set_obj(settings, "font", fontSettings);
+        obs_data_set_bool(settings, "read_from_file", false);
+        obs_data_set_string(settings, "text", text.toUtf8().constData());
+        obs_source_update(source, settings);
+        obs_data_release(fontSettings);
+        obs_data_release(settings);
+        obs_source_release(source);
+        status->setText(text.isEmpty() ? "Oculta" : "Texto enviado diretamente ao OBS");
+    }
+    void showSlide(int index) {
+        if (index < 0 || index >= pages.size()) return;
+        onAir = index; writeText(pages.at(index)); slides->setCurrentRow(index);
+    }
+    void hide() { onAir = -1; writeText(""); }
+    void importTxt() {
+        const auto paths = QFileDialog::getOpenFileNames(this, "Importar TXT", {}, "Texto (*.txt)");
+        for (const auto &path : paths) {
+            QFile f(path);
+            if (f.open(QIODevice::ReadOnly)) scene().files.push_back({QFileInfo(f).fileName(), QString::fromUtf8(f.readAll())});
+        }
+        hide(); refreshFiles();
+    }
+    void exportCollection() {
+        QString path = QFileDialog::getSaveFileName(this, "Exportar coleção", "colecao-legendas.json", "JSON (*.json)");
+        if (path.isEmpty()) return;
+        QJsonArray array;
+        for (const auto &s : collection) {
+            QJsonArray entries;
+            for (const auto &f : s.files) entries.append(QJsonObject{{"name", f.name}, {"text", f.text}});
+            array.append(QJsonObject{{"name", s.name}, {"files", entries}});
+        }
+        QJsonObject root{{"scenes", array}, {"width", width->value()}, {"lines", lines->value()},
+                         {"size", size->value()}, {"family", fonts->currentFont().family()},
+                         {"style", styles->currentText()}, {"target", target->text()}};
+        QFile f(path); if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(root).toJson());
+    }
+    void importCollection() {
+        QString path = QFileDialog::getOpenFileName(this, "Importar coleção", {}, "JSON (*.json)");
+        QFile f(path); if (path.isEmpty() || !f.open(QIODevice::ReadOnly)) return;
+        const auto root = QJsonDocument::fromJson(f.readAll()).object();
+        std::vector<SubtitleScene> incoming;
+        for (const auto &value : root.value("scenes").toArray()) {
+            auto obj = value.toObject(); SubtitleScene s{obj.value("name").toString(), {}};
+            for (const auto &item : obj.value("files").toArray()) {
+                auto o = item.toObject(); s.files.push_back({o.value("name").toString(), o.value("text").toString()});
+            }
+            incoming.push_back(std::move(s));
+        }
+        if (incoming.empty()) { QMessageBox::warning(this, "Erro", "Coleção sem cenas."); return; }
+        hide(); collection = std::move(incoming);
+        width->setValue(root.value("width").toInt(1200)); lines->setValue(root.value("lines").toInt(2));
+        size->setValue(root.value("size").toInt(48));
+        fonts->setCurrentFont(QFont(root.value("family").toString("Arial")));
+        styles->setCurrentText(root.value("style").toString());
+        target->setText(root.value("target").toString()); refreshScenes();
+    }
+public:
+    LegendasDock() {
+        auto *layout = new QVBoxLayout(this);
+        target = new QLineEdit("Legenda OBS"); layout->addWidget(new QLabel("Nome da fonte Texto (GDI+) no OBS:")); layout->addWidget(target);
+        scenes = new QComboBox; files = new QComboBox;
+        auto *addScene = new QPushButton("+ Cena"), *addFile = new QPushButton("+ TXT");
+        auto *sceneRow = new QHBoxLayout; sceneRow->addWidget(scenes); sceneRow->addWidget(addScene); layout->addLayout(sceneRow);
+        auto *fileRow = new QHBoxLayout; fileRow->addWidget(files); fileRow->addWidget(addFile); layout->addLayout(fileRow);
+        lines = new QSpinBox; lines->setRange(1,20); lines->setValue(2);
+        width = new QSpinBox; width->setRange(50,10000); width->setValue(1200);
+        size = new QSpinBox; size->setRange(6,500); size->setValue(48);
+        fonts = new QFontComboBox; styles = new QComboBox;
+        auto *settings = new QHBoxLayout;
+        for (auto pair : {std::pair<QString,QSpinBox*>{"Linhas",lines}, {"Largura px",width}, {"Tamanho fixo (px)",size}}) {
+            auto *column = new QVBoxLayout; column->addWidget(new QLabel(pair.first)); column->addWidget(pair.second); settings->addLayout(column);
+        }
+        layout->addLayout(settings); layout->addWidget(fonts); layout->addWidget(styles);
+        slides = new QListWidget; layout->addWidget(slides);
+        auto *buttons = new QHBoxLayout;
+        auto *prev = new QPushButton("◀"), *off = new QPushButton("Ocultar"), *next = new QPushButton("▶");
+        buttons->addWidget(prev); buttons->addWidget(off); buttons->addWidget(next); layout->addLayout(buttons);
+        auto *backup = new QHBoxLayout; auto *exp = new QPushButton("Exportar"), *imp = new QPushButton("Importar");
+        backup->addWidget(exp); backup->addWidget(imp); layout->addLayout(backup);
+        status = new QLabel("Sem legenda"); layout->addWidget(status);
+        connect(addScene,&QPushButton::clicked,this,[this]{
+            bool ok=false; auto name=QInputDialog::getText(this,"Nova cena","Nome:",QLineEdit::Normal,{},&ok);
+            if(ok && !name.trimmed().isEmpty()){hide();collection.push_back({name,{}}); refreshScenes(); scenes->setCurrentIndex(int(collection.size()-1));}
+        });
+        connect(addFile,&QPushButton::clicked,this,[this]{if(sceneIndex()>=0) importTxt();});
+        connect(scenes,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int){hide();refreshFiles();});
+        connect(files,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int){hide();rebuild();});
+        for(auto *spin : {lines,width,size}) connect(spin,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int){hide();rebuild();});
+        connect(fonts,&QFontComboBox::currentFontChanged,this,[this](const QFont&){hide();refreshStyles();});
+        connect(styles,&QComboBox::currentTextChanged,this,[this](const QString&){hide();rebuild();});
+        connect(slides,&QListWidget::itemClicked,this,[this](QListWidgetItem *item){showSlide(slides->row(item));});
+        connect(prev,&QPushButton::clicked,this,[this]{showSlide(onAir<0?0:onAir-1);});
+        connect(next,&QPushButton::clicked,this,[this]{showSlide(onAir<0?0:onAir+1);});
+        connect(off,&QPushButton::clicked,this,[this]{hide();});
+        connect(exp,&QPushButton::clicked,this,[this]{exportCollection();});
+        connect(imp,&QPushButton::clicked,this,[this]{importCollection();});
+        refreshScenes(); refreshStyles();
+    }
+};
+
+bool obs_module_load(void) {
+    auto *dock = new LegendasDock();
+    if (!obs_frontend_add_dock_by_id("obs_legendas_native", "OBS Legendas", dock)) {
+        delete dock; return false;
+    }
+    blog(LOG_INFO,"OBS Legendas native dock loaded");
+    return true;
+}
